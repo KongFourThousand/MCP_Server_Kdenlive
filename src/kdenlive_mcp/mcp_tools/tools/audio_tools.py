@@ -222,10 +222,35 @@ def register(mcp: FastMCP) -> None:
     @mcp.tool()
     @catch_errors
     @mutates
+    def set_linked_audio(clip_id: str, enabled: bool, sequence_id: str | None = None,
+                         project_id: str | None = None) -> dict:
+        """Keep (enabled=True) or drop (False) a video clip's own sound. Kept
+        sound is written as a linked clip on an audio track (see add_clip's
+        linked_audio_track)."""
+        session = get_state().get(project_id)
+        found = _seq(session, sequence_id).get_clip(clip_id)
+        if found is None:
+            raise ClipNotFoundError(f"Clip not found: {clip_id}")
+        _, clip = found
+        if clip.clip_type != "video":
+            raise InvalidOperationError(f"Clip '{clip_id}' is a {clip.clip_type} clip, not a video clip")
+        if enabled:
+            clip.metadata.pop("audio_detached", None)
+        else:
+            clip.metadata["audio_detached"] = True
+        session.project.dirty = True
+        return tool_result(clip=clip_summary(clip, session.project))
+
+    @mcp.tool()
+    @catch_errors
+    @mutates
     def set_clip_volume(clip_id: str, level_db: float, sequence_id: str | None = None,
                          project_id: str | None = None) -> dict:
         """Set a clip's audio gain in dB (Kdenlive's real "volume" effect, level -100..50 dB, 0 = unchanged).
-        Reuses the clip's existing volume effect if it already has one."""
+        Reuses the clip's existing volume effect if it already has one. On a
+        video clip this sets the level of its linked sound. Keyframe the
+        level (fades, ducking) with add_keyframe on the returned effect_id;
+        keyframe times count from the clip's start."""
         session = get_state().get(project_id)
         project = session.project
         seq = _seq(session, sequence_id)

@@ -45,7 +45,7 @@ def register(mcp: FastMCP) -> None:
         seq = session.project.active_sequence()
         if seq is None:
             return json.dumps({"error": "Project has no active sequence"})
-        return json.dumps(sequence_summary(seq, session.project), indent=2)
+        return json.dumps(sequence_summary(seq, session.project, session.media_index), indent=2)
 
     @mcp.resource("kdenlive://tracks")
     def tracks_resource() -> str:

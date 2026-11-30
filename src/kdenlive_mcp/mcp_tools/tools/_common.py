@@ -79,8 +79,8 @@ def f2s(frames: int, project: Project) -> float:
     return round(frames_to_seconds(frames, project.settings.fps), 4)
 
 
-def clip_summary(clip: Clip, project: Project) -> dict[str, Any]:
-    return {
+def clip_summary(clip: Clip, project: Project, linked_audio_track: Track | None = None) -> dict[str, Any]:
+    summary = {
         "id": clip.id, "track_id": clip.track_id, "clip_type": clip.clip_type,
         "name": clip.name, "asset_id": clip.asset_id,
         "start": f2s(clip.position, project), "end": f2s(clip.end, project),
@@ -91,24 +91,48 @@ def clip_summary(clip: Clip, project: Project) -> dict[str, Any]:
         "effect_count": len(clip.effects),
         "effects": [{"id": e.id, "service": e.service, "enabled": e.enabled} for e in clip.effects],
     }
+    if linked_audio_track is not None:
+        # The clip's own sound is written as a linked clip on this audio
+        # track; set_clip_volume / audio effects on this clip control it,
+        # set_linked_audio(enabled=False) drops it.
+        summary["linked_audio_track"] = linked_audio_track.name
+    return summary
 
 
-def track_summary(track: Track, project: Project) -> dict[str, Any]:
-    return {
+def track_summary(track: Track, project: Project, placement: dict[str, Track] | None = None) -> dict[str, Any]:
+    placement = placement or {}
+    summary = {
         "id": track.id, "index": track.index, "track_type": track.track_type, "name": track.name,
         "muted": track.muted, "locked": track.locked, "solo": track.solo,
         "clip_count": len(track.clips), "duration": f2s(track.duration(), project),
-        "clips": [clip_summary(c, project) for c in track.sorted_clips()],
+        "clips": [clip_summary(c, project, placement.get(c.id)) for c in track.sorted_clips()],
     }
+    if track.track_type == "audio":
+        linked = [cid for cid, t in placement.items() if t.id == track.id]
+        if linked:
+            summary["linked_audio_from"] = linked  # video clips whose sound sits on this track
+    return summary
 
 
-def sequence_summary(seq: Sequence, project: Project) -> dict[str, Any]:
-    return {
+def sequence_summary(seq: Sequence, project: Project, media_index=None) -> dict[str, Any]:
+    placement, extra = ({}, [])
+    if media_index is not None:
+        from kdenlive_mcp.core.timeline.linked_audio import allocate_linked_audio
+        placement, extra = allocate_linked_audio(seq, media_index)
+    summary = {
         "id": seq.id, "name": seq.name, "duration": f2s(seq.duration(), project),
-        "video_tracks": [track_summary(t, project) for t in seq.video_tracks()],
-        "audio_tracks": [track_summary(t, project) for t in seq.audio_tracks()],
+        "video_tracks": [track_summary(t, project, placement) for t in seq.video_tracks()],
+        "audio_tracks": [track_summary(t, project, placement) for t in seq.audio_tracks()],
         "marker_count": len(seq.markers),
     }
+    if extra:
+        # No audio track was free for these clips' sound; the file gets
+        # extra audio tracks for them. create_track(audio) avoids this.
+        summary["extra_audio_tracks_in_file"] = [
+            {"name": t.name, "linked_audio_from": [cid for cid, pt in placement.items() if pt.id == t.id]}
+            for t in extra
+        ]
+    return summary
 
 
 def project_summary(project: Project) -> dict[str, Any]:

@@ -37,6 +37,7 @@ from pathlib import Path
 
 from kdenlive_mcp.core.assets.model import MediaAsset, MediaIndex
 from kdenlive_mcp.core.keyframes.easing import sample_track
+from kdenlive_mcp.core.timeline.linked_audio import allocate_linked_audio
 from kdenlive_mcp.core.timeline.model import (
     Clip, EffectInstance, KeyframeTrack, Project, Sequence, Track,
 )
@@ -382,37 +383,12 @@ class KdenliveXmlWriter:
 
     # ------------------------------------------------------- linked audio -
 
-    def _has_linked_audio(self, clip: Clip) -> bool:
-        if clip.clip_type != "video" or not clip.asset_id or clip.metadata.get("audio_detached"):
-            return False
-        asset = self.media_index.get(clip.asset_id)
-        return bool(asset and asset.kind != "image" and asset.has_audio)
-
     def _allocate_linked_audio(self, sequence: Sequence) -> list[Track]:
-        """Pick an audio track for every video clip whose media has sound:
-        the one numbered like its video track (V1 -> A1) when free over the
-        clip's span, else any free one, else a new audio track that exists
-        only in the written file. Returns those extra tracks."""
-        audio = list(sequence.audio_tracks())
-        extra: list[Track] = []
-        busy: dict[str, list[tuple[int, int]]] = {t.id: [(c.position, c.end) for c in t.clips] for t in audio}
-
-        def free(track: Track, start: int, end: int) -> bool:
-            return all(end <= s or start >= e for s, e in busy[track.id])
-
-        for vtrack in sequence.video_tracks():
-            for clip in vtrack.sorted_clips():
-                if not self._has_linked_audio(clip):
-                    continue
-                candidates = sorted([*audio, *extra], key=lambda t: (t.index != vtrack.index, t.index))
-                target = next((t for t in candidates if free(t, clip.position, clip.end)), None)
-                if target is None:
-                    n = len(audio) + len(extra)
-                    target = Track(id=f"linked_audio_{n}", index=n, track_type="audio", name=f"A{n + 1}")
-                    extra.append(target)
-                    busy[target.id] = []
-                busy[target.id].append((clip.position, clip.end))
-                self._linked_audio[clip.id] = (clip, target)
+        """Record which audio track carries each sounding video clip's sound
+        (see core.timeline.linked_audio). Returns the file-only extra tracks."""
+        placement, extra = allocate_linked_audio(sequence, self.media_index)
+        clips = {c.id: c for t in sequence.video_tracks() for c in t.clips}
+        self._linked_audio = {cid: (clips[cid], track) for cid, track in placement.items()}
         return extra
 
     def _write_av_groups(self, master: ET.Element, sequence: Sequence, track_position: dict[str, int]) -> None:

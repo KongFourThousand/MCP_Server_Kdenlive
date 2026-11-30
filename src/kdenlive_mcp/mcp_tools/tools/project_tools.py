@@ -72,7 +72,7 @@ def register(mcp: FastMCP) -> None:
         """Return a summary of the active (or given) project: settings, sequences, tracks."""
         session = get_state().get(project_id)
         summary = project_summary(session.project)
-        summary["sequences"] = [sequence_summary(s, session.project) for s in session.project.sequences]
+        summary["sequences"] = [sequence_summary(s, session.project, session.media_index) for s in session.project.sequences]
         return tool_result(project=summary)
 
     @mcp.tool()
@@ -118,7 +118,7 @@ def register(mcp: FastMCP) -> None:
     def list_sequences(project_id: str | None = None) -> dict:
         """List every sequence (timeline) in the project."""
         session = get_state().get(project_id)
-        return tool_result(sequences=[sequence_summary(s, session.project) for s in session.project.sequences])
+        return tool_result(sequences=[sequence_summary(s, session.project, session.media_index) for s in session.project.sequences])
 
     @mcp.tool()
     @catch_errors
@@ -134,7 +134,7 @@ def register(mcp: FastMCP) -> None:
         seq.tracks.append(Track(id=new_id("track"), index=1, track_type="audio", name="A2"))
         session.project.sequences.append(seq)
         session.project.dirty = True
-        return tool_result(sequence=sequence_summary(seq, session.project))
+        return tool_result(sequence=sequence_summary(seq, session.project, session.media_index))
 
     @mcp.tool()
     @catch_errors

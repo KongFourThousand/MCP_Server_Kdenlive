@@ -5,6 +5,7 @@ from __future__ import annotations
 from mcp.server.fastmcp import FastMCP
 
 from kdenlive_mcp.core.timeline import ops
+from kdenlive_mcp.core.timeline.linked_audio import allocate_linked_audio
 from kdenlive_mcp.errors import InvalidOperationError
 from kdenlive_mcp.mcp_tools.state import get_state
 from kdenlive_mcp.mcp_tools.tools._common import catch_errors, mutates, clip_summary, f2s, s2f, tool_result, track_summary
@@ -31,15 +32,29 @@ def register(mcp: FastMCP) -> None:
     def add_clip(track_id: str, position: float, source_in: float, source_out: float,
                  asset_id: str | None = None, clip_type: str = "video", name: str = "",
                  sequence_id: str | None = None, project_id: str | None = None) -> dict:
-        """Place a clip on a track. Times are in seconds; source_in/source_out address the asset's own timeline."""
+        """Place a clip on a track. Times are in seconds (rounded to whole
+        frames; chain clips with the returned `end`); source_in/source_out
+        address the asset's own timeline.
+
+        A video clip whose media has sound keeps it: the sound is written as
+        a linked clip on an audio track, named in the result as
+        `linked_audio_track` (an audio track is created if none is free over
+        the clip's span). Control it with set_clip_volume or audio effects
+        on this video clip; drop it with set_linked_audio(enabled=False)."""
         session = get_state().get(project_id)
         p = session.project
+        seq_id = _seq_id(session, sequence_id)
         clip = ops.add_clip(
-            p, _seq_id(session, sequence_id), track_id,
+            p, seq_id, track_id,
             position=s2f(position, p), in_point=s2f(source_in, p), out_point=s2f(source_out, p),
             asset_id=asset_id, clip_type=clip_type, name=name,
         )
-        return tool_result(clip=clip_summary(clip, p))
+        seq = p.get_sequence(seq_id)
+        placement, extra = allocate_linked_audio(seq, session.media_index)
+        if clip.id in placement and placement[clip.id] in extra:
+            ops.create_track(p, seq_id, track_type="audio")
+            placement, _ = allocate_linked_audio(seq, session.media_index)
+        return tool_result(clip=clip_summary(clip, p, placement.get(clip.id)))
 
     @mcp.tool()
     @catch_errors

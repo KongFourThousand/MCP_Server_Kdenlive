@@ -130,3 +130,26 @@ def test_silent_media_gets_no_audio_entry(tmp_path):
 def _track_entries_ids(root: ET.Element) -> list[str]:
     seq = next(t for t in root.findall("tractor") if "kdenlive:uuid" in _props(t))
     return [t.get("producer") for t in seq.findall("track")[1:]]
+
+
+def test_summary_names_the_track_carrying_a_clips_sound(tmp_path):
+    from kdenlive_mcp.mcp_tools.tools._common import sequence_summary
+
+    project, clip = _project_with_talk()
+    summary = sequence_summary(project.active_sequence(), project, _index(tmp_path, has_audio=True))
+    (v1_clip,) = summary["video_tracks"][0]["clips"]
+    assert v1_clip["linked_audio_track"] == "A1"
+    a1 = next(t for t in summary["audio_tracks"] if t["name"] == "A1")
+    assert a1["linked_audio_from"] == [clip.id]
+    assert "extra_audio_tracks_in_file" not in summary
+
+
+def test_summary_reports_file_only_tracks_when_every_audio_track_is_busy(tmp_path):
+    from kdenlive_mcp.mcp_tools.tools._common import sequence_summary
+
+    project, clip = _project_with_talk()
+    seq = project.active_sequence()
+    for track in seq.audio_tracks():
+        ops.add_clip(project, seq.id, track.id, position=0, in_point=0, out_point=300, clip_type="color")
+    summary = sequence_summary(seq, project, _index(tmp_path, has_audio=True))
+    assert summary["extra_audio_tracks_in_file"] == [{"name": "A3", "linked_audio_from": [clip.id]}]
