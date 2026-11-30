@@ -70,22 +70,63 @@ def _center_rect(frame_w: int, frame_h: int, w: float, h: float, anchor: str = "
 
 # ------------------------------------------------------------- primitives -
 
+def _path_at(path: list[tuple], frame: int) -> tuple:
+    """Piecewise-linear value of a [(frame, *values)] path, clamped at both ends."""
+    pts = sorted(path, key=lambda p: p[0])
+    if frame <= pts[0][0]:
+        return tuple(pts[0][1:])
+    for (f0, *a), (f1, *b) in zip(pts, pts[1:]):
+        if f0 <= frame <= f1:
+            t = 0.0 if f1 == f0 else (frame - f0) / (f1 - f0)
+            return tuple(av + (bv - av) * t for av, bv in zip(a, b))
+    return tuple(pts[-1][1:])
+
+
+def _edit_rect(clip: Clip, frame_w: int, frame_h: int, path: list[tuple], change, easing: Easing,
+               bezier_handles: tuple[float, float, float, float] | None = None) -> EffectInstance:
+    """Change only some components of the clip's qtblend rect (x, y, w, h,
+    opacity). Position, scale and opacity share that one keyframed rect, so
+    each primitive keeps whatever the others already set: at every new and
+    every existing keyframe, `change(frame, current_rect)` rewrites just its
+    own components. (Writing whole rects let a later animate_opacity reset
+    an earlier animate_scale back to full frame.)"""
+    from kdenlive_mcp.core.keyframes.easing import interpolate
+
+    effect = _get_or_create_transform(clip)
+    rect = effect.keyframed_params.get("rect")
+    rotation = effect.keyframed_params.get("rotation")
+    existing = {kf.frame: kf for kf in rect.keyframes} if rect else {}
+    new_frames = {p[0] for p in path}
+    for frame in sorted(new_frames | set(existing)):
+        current = tuple(interpolate(rect, frame)) if existing else (0.0, 0.0, frame_w, frame_h, 1.0)
+        value = change(frame, current)
+        if frame in new_frames:
+            effect.set_keyframe("rect", frame, value, easing, bezier_handles)
+            rot = interpolate(rotation, frame) if rotation and rotation.keyframes else 0.0
+            effect.set_keyframe("rotation", frame, rot, easing, bezier_handles)
+        else:
+            kf = existing[frame]
+            effect.set_keyframe("rect", frame, value, kf.easing, kf.bezier_handles)
+    return effect
+
+
 def animate_position(clip: Clip, frame_w: int, frame_h: int, path: list[tuple[int, float, float]],
                       *, easing: Easing = Easing.EASE_IN_OUT,
                       bezier_handles: tuple[float, float, float, float] | None = None) -> EffectInstance:
-    frames = [TransformKeyframe(f, x, y, frame_w, frame_h, easing=easing, bezier_handles=bezier_handles)
-              for f, x, y in path]
-    return apply_transform_keyframes(clip, frames)
+    def change(frame, cur):
+        x, y = _path_at(path, frame)
+        return (x, y, cur[2], cur[3], cur[4])
+    return _edit_rect(clip, frame_w, frame_h, path, change, easing, bezier_handles)
 
 
 def animate_scale(clip: Clip, frame_w: int, frame_h: int, path: list[tuple[int, float]],
                    *, anchor: str = "center", easing: Easing = Easing.EASE_IN_OUT) -> EffectInstance:
-    frames = []
-    for f, scale in path:
+    def change(frame, cur):
+        (scale,) = _path_at(path, frame)
         w, h = frame_w * scale, frame_h * scale
         x, y = _center_rect(frame_w, frame_h, w, h, anchor)
-        frames.append(TransformKeyframe(f, x, y, w, h, easing=easing))
-    return apply_transform_keyframes(clip, frames)
+        return (x, y, w, h, cur[4])
+    return _edit_rect(clip, frame_w, frame_h, path, change, easing)
 
 
 def animate_rotation(clip: Clip, frame_w: int, frame_h: int, path: list[tuple[int, float]],
@@ -97,9 +138,10 @@ def animate_rotation(clip: Clip, frame_w: int, frame_h: int, path: list[tuple[in
 
 def animate_opacity(clip: Clip, frame_w: int, frame_h: int, path: list[tuple[int, float]],
                      *, easing: Easing = Easing.LINEAR) -> EffectInstance:
-    x, y = _center_rect(frame_w, frame_h, frame_w, frame_h)
-    frames = [TransformKeyframe(f, x, y, frame_w, frame_h, opacity=o, easing=easing) for f, o in path]
-    return apply_transform_keyframes(clip, frames)
+    def change(frame, cur):
+        (opacity,) = _path_at(path, frame)
+        return (cur[0], cur[1], cur[2], cur[3], opacity)
+    return _edit_rect(clip, frame_w, frame_h, path, change, easing)
 
 
 def animate_anchor_point(clip: Clip, anchor: str) -> None:

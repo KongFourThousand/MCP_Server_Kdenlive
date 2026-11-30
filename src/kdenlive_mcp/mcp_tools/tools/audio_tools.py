@@ -236,15 +236,16 @@ def register(mcp: FastMCP) -> None:
         if not (-100 <= level_db <= 50):
             raise InvalidOperationError("level_db must be between -100 and 50")
 
-        existing = next((e for e in clip.effects if e.service == "volume"), None)
-        if existing is not None:
-            existing.params["level"] = level_db
+        effect = next((e for e in clip.effects if e.service == "volume"), None)
+        if effect is not None:
+            effect.params["level"] = level_db
         else:
             effect = create_effect("volume", params={"level": level_db})
             effect.index = clip.next_effect_index()
             clip.effects.append(effect)
         project.dirty = True
-        return tool_result(clip_id=clip_id, level_db=level_db)
+        # effect_id lets callers keyframe "level" (fades, ducking) with add_keyframe.
+        return tool_result(clip_id=clip_id, level_db=level_db, effect_id=effect.id)
 
     @mcp.tool()
     @catch_errors
