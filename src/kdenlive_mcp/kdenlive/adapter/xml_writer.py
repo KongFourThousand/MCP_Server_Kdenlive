@@ -145,9 +145,12 @@ def _prop(parent: ET.Element, name: str, value=None) -> ET.Element:
 class KdenliveXmlWriter:
     """Serializes a Project (+ its MediaIndex) into `.kdenlive` XML text."""
 
-    def __init__(self, project: Project, media_index: MediaIndex):
+    def __init__(self, project: Project, media_index: MediaIndex, *, for_render: bool = False):
+        """`for_render`: the file only feeds melt (render_engine), never
+        Kdenlive, so subtitles may use a filter Kdenlive doesn't know."""
         self.project = project
         self.media_index = media_index
+        self.for_render = for_render
         self.ids = _IdAllocator()
         self._asset_chain_id: dict[str, str] = {}  # asset_id -> the BIN's own dedicated chain (main_bin only)
         self._asset_bin_id: dict[str, int] = {}
@@ -443,12 +446,18 @@ class KdenliveXmlWriter:
         _prop(master, "kdenlive:sequenceproperties.globalSubtitleStyles", "[\n]\n")
         _prop(master, "kdenlive:sequenceproperties.hidesubtitle", "0")
 
-        # avfilter.ass with complex shaping, not Kdenlive's avfilter.subtitles:
-        # the subtitles filter lays text out with libass simple shaping, which
-        # drops Thai tone marks stacked over a vowel (นี่ -> นี, ครั้ง -> ครัง).
+        # Kdenlive's avfilter.subtitles lays text out with libass simple
+        # shaping, which drops Thai tone marks stacked over a vowel (นี่ -> นี,
+        # ครั้ง -> ครัง). Our own renders use avfilter.ass with complex shaping.
+        # Saved projects keep avfilter.subtitles: Kdenlive 26 deletes an
+        # avfilter.ass filter on load ("Clip Problems: Effect avfilter.ass
+        # Remove") and rebuilds its own, so its own renders still drop them.
         flt = _sub(master, "filter", id=self.ids.next("filter"))
-        _prop(flt, "mlt_service", "avfilter.ass")
-        _prop(flt, "av.shaping", "complex")
+        if self.for_render:
+            _prop(flt, "mlt_service", "avfilter.ass")
+            _prop(flt, "av.shaping", "complex")
+        else:
+            _prop(flt, "mlt_service", "avfilter.subtitles")
         _prop(flt, "av.alpha", "1")
         _prop(flt, "internal_added", "237")
         _prop(flt, "av.filename", str(ass_path))

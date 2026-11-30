@@ -141,7 +141,7 @@ class RenderManager:
         scratch_project_path = scratch_dir / f"{job_id}.kdenlive"
         log_path = scratch_dir / f"{job_id}.log"
 
-        writer = KdenliveXmlWriter(project, media_index)
+        writer = KdenliveXmlWriter(project, media_index, for_render=True)
         writer.write(scratch_project_path)
 
         fps = project.settings.fps
