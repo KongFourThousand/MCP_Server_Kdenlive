@@ -221,29 +221,114 @@ class KdenliveXmlParser:
         track_refs = [t.get("producer") for t in seq_el.findall("track") if t.get("producer")]
 
         video_index = 0
-        audio_index = 0
-        for ref in track_refs:
+        audio_tracks: list = []
+        # Group leaves address tracks by position in this list, counted
+        # without the black background track at index 0.
+        track_at_position: dict[int, Track] = {}
+        silent_video_tracks: set[str] = set()
+        for position, ref in enumerate(track_refs):
             track_tractor = self._elements_by_id.get(ref)
             if track_tractor is None or track_tractor.tag != "tractor":
                 continue  # background color producer or unrecognized ref
             track = self._parse_track(track_tractor, settings, media_index)
             if track is None:
                 continue
+            track_at_position[position - 1] = track
             if track.track_type == "video":
                 track.index = video_index
                 video_index += 1
+                if any(t.get("hide") in ("audio", "both") for t in track_tractor.findall("track")):
+                    silent_video_tracks.add(track.id)
             else:
-                track.index = audio_index
-                audio_index += 1
+                audio_tracks.append(track)
             sequence.tracks.append(track)
+        # Audio tracks are stored highest-numbered first (A2, A1, V1, ...):
+        # Kdenlive's A1 is the one nearest the video tracks.
+        for index, track in enumerate(reversed(audio_tracks)):
+            track.index = index
 
+        self._merge_linked_audio(props, sequence, track_at_position, silent_video_tracks, media_index)
         self._parse_subtitles(seq_el, sequence, settings)
         return sequence
 
+    def _merge_linked_audio(self, props: dict[str, str], sequence: Sequence, track_at_position: dict[int, Track],
+                            silent_video_tracks: set[str], media_index: MediaIndex) -> None:
+        """Fold Kdenlive's picture+sound pairs ("AVSplit" groups) back into
+        one model clip that carries its own sound (see xml_writer). A video
+        clip on a hide="audio" track left without its sound entry -- the
+        user deleted, moved or trimmed it apart in Kdenlive -- is marked
+        audio_detached so the writer won't add the sound back."""
+        import json
+
+        try:
+            groups = json.loads(props.get("kdenlive:sequenceproperties.groups") or "[]")
+        except json.JSONDecodeError:
+            groups = []
+
+        def clip_at(leaf: dict) -> tuple[Track, Clip] | None:
+            try:
+                position, frame, _ = leaf["data"].split(":")
+                track = track_at_position[int(position)]
+            except (KeyError, ValueError):
+                return None
+            clip = next((c for c in track.clips if c.position == int(frame)), None)
+            return (track, clip) if clip else None
+
+        def walk(nodes: list) -> list[dict]:
+            found = []
+            for node in nodes:
+                if node.get("type") == "AVSplit":
+                    found.append(node)
+                found.extend(walk(node.get("children", [])))
+            return found
+
+        merged: set[str] = set()
+        for group in walk(groups):
+            members = [m for m in (clip_at(leaf) for leaf in group.get("children", [])) if m]
+            video = next((m for m in members if m[0].track_type == "video"), None)
+            audio = next((m for m in members if m[0].track_type == "audio"), None)
+            if not video or not audio:
+                continue
+            (_, vclip), (atrack, aclip) = video, audio
+            same_span = (vclip.asset_id, vclip.in_point, vclip.out_point, vclip.speed) == \
+                (aclip.asset_id, aclip.in_point, aclip.out_point, aclip.speed)
+            if not same_span:
+                continue
+            vclip.effects.extend(aclip.effects)
+            atrack.clips.remove(aclip)
+            merged.add(vclip.id)
+
+        for track in sequence.video_tracks():
+            if track.id not in silent_video_tracks:
+                continue  # older files of ours: sound plays from the video track itself
+            for clip in track.clips:
+                asset = media_index.get(clip.asset_id) if clip.asset_id else None
+                if clip.id not in merged and clip.clip_type == "video" and asset and asset.has_audio:
+                    clip.metadata["audio_detached"] = True
+
     def _parse_subtitles(self, seq_el: ET.Element, sequence: Sequence, settings: ProjectSettings) -> None:
-        """Subtitles live in a sibling .srt file referenced by an
-        avfilter.subtitles filter on the sequence tractor -- see
-        xml_writer._write_subtitles for the ground truth this mirrors."""
+        """Kdenlive 26 lists .ass subtitle files in the sequence's
+        `subtitlesList` property (see xml_writer._write_subtitles). Older
+        projects reference a sibling .srt through an avfilter.subtitles
+        filter, which is the fallback below."""
+        import json
+
+        from kdenlive_mcp.core.subtitles.ass import parse_ass
+
+        raw_list = _props(seq_el).get("kdenlive:sequenceproperties.subtitlesList")
+        if raw_list:
+            try:
+                entries = json.loads(raw_list)
+            except json.JSONDecodeError:
+                entries = []
+            for entry in entries:
+                candidate = Path(entry.get("file", ""))
+                if not candidate.is_absolute() and self._root_dir is not None:
+                    candidate = self._root_dir / candidate
+                if candidate.suffix == ".ass" and candidate.exists():
+                    sequence.subtitles.extend(parse_ass(candidate.read_text(encoding="utf-8"), settings.fps))
+                    return
+
         for flt in seq_el.findall("filter"):
             fprops = _props(flt)
             if fprops.get("mlt_service") != "avfilter.subtitles":
@@ -264,7 +349,8 @@ class KdenliveXmlParser:
             if not candidate.exists():
                 continue
             from kdenlive_mcp.core.subtitles.srt import parse_srt
-            sequence.subtitles.extend(parse_srt(candidate.read_text(encoding="utf-8"), settings.fps))
+            parse = parse_ass if candidate.suffix == ".ass" else parse_srt
+            sequence.subtitles.extend(parse(candidate.read_text(encoding="utf-8"), settings.fps))
             return
 
     def _parse_track(self, tractor_el: ET.Element, settings: ProjectSettings, media_index: MediaIndex) -> Track | None:

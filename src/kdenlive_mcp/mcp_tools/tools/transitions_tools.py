@@ -65,9 +65,11 @@ def register(mcp: FastMCP) -> None:
         seq = project.get_sequence(sid) if sid else None
         if seq is None:
             raise InvalidOperationError("Project has no active sequence")
-        if seq.get_clip(clip_a_id) is None:
+        found_a = seq.get_clip(clip_a_id)
+        if found_a is None:
             raise ClipNotFoundError(f"Clip not found: {clip_a_id}")
-        if seq.get_clip(clip_b_id) is None:
+        found_b = seq.get_clip(clip_b_id)
+        if found_b is None:
             raise ClipNotFoundError(f"Clip not found: {clip_b_id}")
 
         position = s2f(position_seconds, project)
@@ -75,6 +77,16 @@ def register(mcp: FastMCP) -> None:
 
         if transition_type == "hard_cut":
             return tool_result(created=[])
+
+        # Every style here is an MLT transition blending two tracks; one
+        # whose a_track equals its b_track renders nothing, and Kdenlive
+        # rewrites it on load.
+        if found_a[0].id == found_b[0].id:
+            raise InvalidOperationError(
+                f"Clips '{clip_a_id}' and '{clip_b_id}' are on the same track ({found_a[0].name})",
+                suggestion="Move clip B to another video track (e.g. V2) so it overlaps clip A "
+                           "for the transition's span, then add the transition.",
+            )
 
         if transition_type in ("dip_to_black", "dip_to_white"):
             fn = transitions.dip_to_black if transition_type == "dip_to_black" else transitions.dip_to_white

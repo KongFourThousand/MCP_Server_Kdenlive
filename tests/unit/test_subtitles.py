@@ -108,7 +108,7 @@ def test_import_export_srt_files(tmp_path):
     assert len(reimported) == 2
 
 
-def test_writer_creates_sibling_srt_and_parser_reads_it_back(tmp_path):
+def test_writer_creates_sibling_ass_and_parser_reads_it_back(tmp_path):
     project = new_project("Writer Parser Roundtrip")
     seq = project.active_sequence()
     sub_ops.add_subtitle(project, seq.id, start_frame=0, end_frame=60, text="Hello")
@@ -118,8 +118,9 @@ def test_writer_creates_sibling_srt_and_parser_reads_it_back(tmp_path):
     out_path = tmp_path / "project.kdenlive"
     KdenliveXmlWriter(project, media_index).write(out_path)
 
-    srt_path = Path(str(out_path) + ".srt")
-    assert srt_path.exists()
+    ass_path = Path(str(out_path) + ".ass")
+    assert ass_path.exists()
+    assert ass_path.as_posix() in out_path.read_text(encoding="utf-8")  # listed in subtitlesList
 
     parser = KdenliveXmlParser(out_path.read_text(), source_path=out_path)
     reparsed_project, _ = parser.parse_project()

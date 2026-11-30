@@ -44,10 +44,11 @@ def test_video_clip_gets_dedicated_bin_and_placement_chains(tmp_path):
 
     chains = root.findall("chain")
     matching = [c for c in chains if _props(c).get("resource") == str(src)]
-    # One dedicated bin chain + one dedicated timeline-placement chain --
-    # never a single chain referenced from both main_bin and a playlist.
-    assert len(matching) == 2, f"expected 2 distinct chain elements for one asset, got {len(matching)}"
-    assert len({c.get("id") for c in matching}) == 2, "the two chains must be distinct elements"
+    # One dedicated bin chain + one for the picture on V1 + one for the
+    # linked sound on A1 (the media has audio) -- never one chain
+    # referenced from both main_bin and a playlist.
+    assert len(matching) == 3, f"expected 3 distinct chain elements for one asset, got {len(matching)}"
+    assert len({c.get("id") for c in matching}) == 3, "the chains must be distinct elements"
 
     control_uuids = {_props(c).get("kdenlive:control_uuid") for c in matching}
     assert len(control_uuids) == 1, "every instance of the same asset must share one control_uuid"

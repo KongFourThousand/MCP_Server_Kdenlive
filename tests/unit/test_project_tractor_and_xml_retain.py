@@ -50,10 +50,11 @@ def test_final_top_level_element_is_the_project_tractor(tmp_path):
     tracks = last.findall("track")
     assert len(tracks) == 1, "the project tractor must have exactly one track, pointing at the sequence"
 
-    # The sequence tractor is the second-to-last top-level element (written
-    # right before the project tractor that wraps it).
-    sequence_tractor = children[-2]
-    assert tracks[0].get("producer") == sequence_tractor.get("id")
+    # It wraps the sequence tractor (main_bin sits between them, as in files
+    # Kdenlive 26 saves, so main_bin can reference the sequence).
+    sequence_tractor = next(c for c in children if c.get("id") == tracks[0].get("producer"))
+    assert sequence_tractor.tag == "tractor"
+    assert any(p.get("name") == "kdenlive:uuid" for p in sequence_tractor.findall("property"))
 
 
 def test_project_tractor_spans_the_full_sequence_duration(tmp_path):

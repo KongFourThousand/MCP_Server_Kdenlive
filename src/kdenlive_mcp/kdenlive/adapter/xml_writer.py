@@ -20,18 +20,17 @@ Ground truth for every structural choice here was taken from real Kdenlive
     "animation string" of `frame=value;frame=value;...`, where the "rect"
     param's value is "x y w h opacity" space-separated.
 
-We deliberately do NOT replicate Kdenlive's audio/video "linked clip"
-split (where one bin clip becomes two separate producer instances, one
-video-only on a video track and one audio-only on a paired audio track).
-That's a decoding-performance optimization internal to Kdenlline's own
-GUI, not a requirement of the file format: a single chain, referenced from
-however many playlist entries need it, is valid MLT and keeps this adapter
-far simpler. A video clip's own audio plays through its video track
-normally as a result (no `hide="audio"` is set on video-track tracks).
+A video clip whose media has sound is written as Kdenlive's linked
+"AVSplit" pair: the picture on its video track (every video track carries
+hide="audio") and the sound as a second entry on an audio track. Kdenlive
+26 forces hide="audio" onto video tracks when it saves, so sound left on a
+video track goes silent after one save in the GUI. The internal model
+keeps a single clip; the parser merges the pair back.
 """
 
 from __future__ import annotations
 
+import json
 import uuid
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -98,6 +97,34 @@ class _IdAllocator:
         return val
 
 
+_FALLBACK_AUDIO_SERVICES = frozenset({"volume", "dynamic_loudness", "panner", "audiolevel", "channelcopy", "mute"})
+_audio_services_cache: frozenset[str] | None = None
+
+
+def _audio_effect_services() -> frozenset[str]:
+    """MLT services Kdenlive classes as audio effects (`type="audio"` in its
+    effects/*.xml). Those filters belong on a clip's linked audio entry."""
+    global _audio_services_cache
+    if _audio_services_cache is not None:
+        return _audio_services_cache
+    import re
+
+    from kdenlive_mcp.config import get_config
+
+    services = set(_FALLBACK_AUDIO_SERVICES)
+    effects_dir = get_config().kdenlive_effects_dir
+    if effects_dir and Path(effects_dir).is_dir():
+        for xml_file in Path(effects_dir).glob("*.xml"):
+            head = xml_file.read_text(encoding="utf-8", errors="ignore")[:600]
+            m = re.search(r"<effect\b[^>]*>", head)
+            if m and 'type="audio"' in m.group(0):
+                tag = re.search(r'\btag="([^"]+)"', m.group(0))
+                if tag:
+                    services.add(tag.group(1))
+    _audio_services_cache = frozenset(services)
+    return _audio_services_cache
+
+
 def _sub(parent: ET.Element, tag: str, **attrs) -> ET.Element:
     el = ET.SubElement(parent, tag)
     for k, v in attrs.items():
@@ -136,6 +163,13 @@ class KdenliveXmlWriter:
         self._color_producer_id: dict[str, str] = {}
         self._folder_ids: dict[str, int] = {}  # folder name -> sequential kdenlive:folder.-1.<id>
         self._target_path: Path | None = None
+        # Video clips whose media has sound are written the way Kdenlive
+        # stores them: picture on the video track (hide="audio") plus a
+        # linked audio entry on an audio track, tied by an AVSplit group.
+        self._linked_audio: dict[str, tuple[Clip, Track]] = {}  # video clip id -> (clip, audio track carrying its sound)
+        self._linked_audio_placement: dict[str, str] = {}  # video clip id -> its audio entry's producer
+        self._generated_bin_entries: list[str] = []  # color/text bin producers listed in main_bin
+        self._generated_bin_id: dict[str, int] = {}  # color/text clip id -> its bin clip's kdenlive:id
 
     def _folder_id_for(self, asset: MediaAsset) -> str:
         if not asset.folder:
@@ -202,20 +236,17 @@ class KdenliveXmlWriter:
         for asset in used_assets:
             self._write_bin_producer(mlt, asset)
 
+        extra_audio_tracks = self._allocate_linked_audio(sequence)
         self._write_text_and_color_producers(mlt)
         self._write_placement_producers(mlt, sequence)
 
-        main_bin = _sub(mlt, "playlist", id="main_bin")
-        self._write_doc_properties(main_bin)
-        for asset in used_assets:
-            chain_id = self._asset_chain_id[asset.id]
-            dur_frames = max(1, round(asset.duration * settings.fps_float)) if asset.duration else 1
-            entry = _sub(main_bin, "entry", producer=chain_id,
-                         **{"in": "00:00:00.000"}, out=frames_to_timecode(dur_frames - 1, settings.fps))
-
+        # Kdenlive's A1 is the audio track nearest the video tracks, so audio
+        # goes into the master tractor highest-numbered first (A2, A1, V1, V2),
+        # as in files Kdenlive 26 saves itself.
+        audio_tracks = list(reversed([*sequence.audio_tracks(), *extra_audio_tracks]))
         track_tractor_id: dict[str, str] = {}
 
-        for track in [*sequence.audio_tracks(), *sequence.video_tracks()]:
+        for track in [*audio_tracks, *sequence.video_tracks()]:
             playlist_main = _sub(mlt, "playlist", id=self.ids.next("playlist"))
             self._write_track_clips(playlist_main, track, settings)
             playlist_companion = _sub(mlt, "playlist", id=self.ids.next("playlist"))
@@ -231,7 +262,9 @@ class KdenliveXmlWriter:
             _prop(tractor, "kdenlive:audio_rec")
             if track.locked:
                 _prop(tractor, "kdenlive:locked_track", "1")
-            hide = "video" if track.track_type == "audio" else None
+            # Video tracks never play sound; a clip's audio is its linked
+            # entry on an audio track (see _allocate_linked_audio).
+            hide = "video" if track.track_type == "audio" else "audio"
             _sub(tractor, "track", hide=hide, producer=playlist_main.get("id"))
             _sub(tractor, "track", hide=hide, producer=playlist_companion.get("id"))
             if track.track_type == "audio":
@@ -239,39 +272,59 @@ class KdenliveXmlWriter:
 
             track_tractor_id[track.id] = tractor_id
 
-        master_track_order = ["producer0"] + [track_tractor_id[t.id] for t in sequence.audio_tracks()] \
+        master_track_order = ["producer0"] + [track_tractor_id[t.id] for t in audio_tracks] \
             + [track_tractor_id[t.id] for t in sequence.video_tracks()]
         track_position: dict[str, int] = {"producer0": 0}
-        for pos, t in enumerate(sequence.audio_tracks(), start=1):
+        for pos, t in enumerate(audio_tracks, start=1):
             track_position[t.id] = pos
-        for pos, t in enumerate(sequence.video_tracks(), start=1 + len(sequence.audio_tracks())):
+        for pos, t in enumerate(sequence.video_tracks(), start=1 + len(audio_tracks)):
             track_position[t.id] = pos
 
+        duration = max(1, sequence.duration())
         master = _sub(mlt, "tractor", id="{%s}" % _pad_uuid(project.id),
-                       **{"in": "00:00:00.000"}, out=frames_to_timecode(max(1, sequence.duration()), settings.fps))
+                       **{"in": "00:00:00.000"}, out=frames_to_timecode(duration, settings.fps))
         seq_uuid = master.get("id")
         _prop(master, "kdenlive:uuid", seq_uuid)
         _prop(master, "kdenlive:clipname", sequence.name)
+        # A sequence is also a bin clip (producer_type 17). Without these and
+        # a main_bin entry, Kdenlive 26 reports the sequence as "Unreferenced".
+        _prop(master, "kdenlive:producer_type", "17")
+        _prop(master, "kdenlive:control_uuid", "{%s}" % uuid.uuid4())
+        _prop(master, "kdenlive:id", str(self.ids.next_bin_id()))
+        _prop(master, "kdenlive:clip_type", "0")
+        _prop(master, "kdenlive:folderid", "-1")
+        _prop(master, "kdenlive:maxduration", str(duration))
         _prop(master, "kdenlive:sequenceproperties.hasAudio", "1" if sequence.audio_tracks() else "0")
         _prop(master, "kdenlive:sequenceproperties.hasVideo", "1" if sequence.video_tracks() else "0")
-        _prop(master, "kdenlive:sequenceproperties.tracksCount", str(len(sequence.tracks)))
+        _prop(master, "kdenlive:sequenceproperties.tracksCount", str(len(sequence.tracks) + len(extra_audio_tracks)))
+        self._write_av_groups(master, sequence, track_position)
         _prop(master, "kdenlive:sequenceproperties.documentuuid", seq_uuid)
         _prop(master, "kdenlive:duration", frames_to_timecode(sequence.duration(), settings.fps))
 
         for pos, producer_ref in enumerate(master_track_order):
             _sub(master, "track", producer=producer_ref)
 
-        for pos, track in enumerate(sequence.audio_tracks(), start=1):
+        # User transitions go before the internal compositing below: MLT runs
+        # a tractor's transitions in document order, and once the upper
+        # track's internal qtblend has composited it, a later crossfade has
+        # nothing left to blend (verified with melt; Kdenlive saves this order).
+        self._write_creative_transitions(master, sequence, track_position, settings)
+
+        # internal_added=237 marks these as Kdenlive's own track compositing.
+        # Without it Kdenlive treats them as user compositions, warns, and
+        # adds a second internal set on top.
+        for pos, track in enumerate(audio_tracks, start=1):
             t = _sub(master, "transition", id=self.ids.next("transition"))
             _prop(t, "a_track", "0")
             _prop(t, "b_track", str(pos))
             _prop(t, "mlt_service", "mix")
             _prop(t, "kdenlive_id", "mix")
+            _prop(t, "internal_added", "237")
             _prop(t, "always_active", "1")
             _prop(t, "accepts_blanks", "1")
             _prop(t, "sum", "1")
 
-        video_start = 1 + len(sequence.audio_tracks())
+        video_start = 1 + len(audio_tracks)
         for pos, track in enumerate(sequence.video_tracks(), start=video_start):
             t = _sub(master, "transition", id=self.ids.next("transition"))
             _prop(t, "a_track", "0")
@@ -281,10 +334,23 @@ class KdenliveXmlWriter:
             _prop(t, "rotate_center", "0")
             _prop(t, "mlt_service", "qtblend")
             _prop(t, "kdenlive_id", "qtblend")
+            _prop(t, "internal_added", "237")
             _prop(t, "always_active", "1")
 
-        self._write_creative_transitions(master, sequence, track_position, settings)
         self._write_subtitles(master, sequence, settings)
+
+        # main_bin follows the sequence tractor so its entry can reference it.
+        main_bin = _sub(mlt, "playlist", id="main_bin")
+        self._write_doc_properties(main_bin)
+        for asset in used_assets:
+            chain_id = self._asset_chain_id[asset.id]
+            dur_frames = max(1, round(asset.duration * settings.fps_float)) if asset.duration else 1
+            _sub(main_bin, "entry", producer=chain_id,
+                 **{"in": "00:00:00.000"}, out=frames_to_timecode(dur_frames - 1, settings.fps))
+        for pid in self._generated_bin_entries:
+            _sub(main_bin, "entry", producer=pid, **{"in": "00:00:00.000"}, out=frames_to_timecode(14999, settings.fps))
+        _sub(main_bin, "entry", producer=seq_uuid,
+             **{"in": "00:00:00.000"}, out=frames_to_timecode(duration, settings.fps))
 
         self._write_project_tractor(mlt, master, sequence, settings)
 
@@ -314,29 +380,98 @@ class KdenliveXmlWriter:
              out=frames_to_timecode(max(1, sequence.duration()), settings.fps),
              producer=sequence_tractor.get("id"))
 
+    # ------------------------------------------------------- linked audio -
+
+    def _has_linked_audio(self, clip: Clip) -> bool:
+        if clip.clip_type != "video" or not clip.asset_id or clip.metadata.get("audio_detached"):
+            return False
+        asset = self.media_index.get(clip.asset_id)
+        return bool(asset and asset.kind != "image" and asset.has_audio)
+
+    def _allocate_linked_audio(self, sequence: Sequence) -> list[Track]:
+        """Pick an audio track for every video clip whose media has sound:
+        the one numbered like its video track (V1 -> A1) when free over the
+        clip's span, else any free one, else a new audio track that exists
+        only in the written file. Returns those extra tracks."""
+        audio = list(sequence.audio_tracks())
+        extra: list[Track] = []
+        busy: dict[str, list[tuple[int, int]]] = {t.id: [(c.position, c.end) for c in t.clips] for t in audio}
+
+        def free(track: Track, start: int, end: int) -> bool:
+            return all(end <= s or start >= e for s, e in busy[track.id])
+
+        for vtrack in sequence.video_tracks():
+            for clip in vtrack.sorted_clips():
+                if not self._has_linked_audio(clip):
+                    continue
+                candidates = sorted([*audio, *extra], key=lambda t: (t.index != vtrack.index, t.index))
+                target = next((t for t in candidates if free(t, clip.position, clip.end)), None)
+                if target is None:
+                    n = len(audio) + len(extra)
+                    target = Track(id=f"linked_audio_{n}", index=n, track_type="audio", name=f"A{n + 1}")
+                    extra.append(target)
+                    busy[target.id] = []
+                busy[target.id].append((clip.position, clip.end))
+                self._linked_audio[clip.id] = (clip, target)
+        return extra
+
+    def _write_av_groups(self, master: ET.Element, sequence: Sequence, track_position: dict[str, int]) -> None:
+        """Kdenlive ties a clip's picture and sound with an "AVSplit" group.
+        A leaf is "<track position, counted without the black background
+        track>:<timeline frame>:-1", as in files Kdenlive 26 saves."""
+        if not self._linked_audio:
+            return
+        video_track_of = {c.id: t for t in sequence.video_tracks() for c in t.clips}
+        groups = []
+        for clip_id, (clip, atrack) in self._linked_audio.items():
+            leaves = [
+                {"data": f"{track_position[atrack.id] - 1}:{clip.position}:-1", "leaf": "clip", "type": "Leaf"},
+                {"data": f"{track_position[video_track_of[clip_id].id] - 1}:{clip.position}:-1", "leaf": "clip", "type": "Leaf"},
+            ]
+            groups.append({"children": leaves, "type": "AVSplit"})
+        _prop(master, "kdenlive:sequenceproperties.groups", json.dumps(groups, indent=4) + "\n")
+
     def _write_subtitles(self, master: ET.Element, sequence: Sequence, settings) -> None:
-        """Kdenlive stores a sequence's subtitles as a sibling
-        <name>.kdenlive.srt file (never inline in the XML), referenced by
-        an `avfilter.subtitles` filter on the sequence tractor -- ground
-        truth taken from KDE's own dev-docs/fileformat.md, not guessed.
-        Silently skipped if there's no known target path to place the
-        sibling file next to (see to_string's target_path parameter)."""
+        """Kdenlive 26 keeps subtitles in a sibling <name>.kdenlive.ass file.
+        The GUI loads them from the sequence's `subtitlesList` property; the
+        `avfilter.subtitles` filter burns them in when rendering. Both shapes
+        are copied from a project Kdenlive 26.08.3 saved itself. Skipped when
+        there is no known target path to place the sibling file next to (see
+        to_string's target_path parameter)."""
         if not sequence.subtitles:
             return
         if self._target_path is not None:
-            srt_path = Path(str(self._target_path) + ".srt")
+            ass_path = Path(str(self._target_path) + ".ass")
         elif self.project.path:
-            srt_path = Path(self.project.path + ".srt")
+            ass_path = Path(self.project.path + ".ass")
         else:
             return
+        ass_path = ass_path.resolve()
 
-        from kdenlive_mcp.core.subtitles.srt import format_srt
-        srt_path.write_text(format_srt(sequence.subtitles, settings.fps), encoding="utf-8")
+        from kdenlive_mcp.core.subtitles.ass import format_ass
+        # Optional house style, set with set_project_metadata:
+        # subtitle_font, subtitle_bold ("1"/"0"), subtitle_box ("#RRGGBBAA"),
+        # subtitle_size (px at 1080p).
+        meta = self.project.metadata
+        style = {"font": meta.get("subtitle_font", "Arial"),
+                 "bold": str(meta.get("subtitle_bold", "0")).lower() in ("1", "true", "yes"),
+                 "box": meta.get("subtitle_box", "#000000b0"),
+                 "size": int(meta.get("subtitle_size", 52))}
+        ass_path.write_text(
+            format_ass(sequence.subtitles, settings.fps, width=settings.width, height=settings.height, **style),
+            encoding="utf-8",
+        )
+
+        subtitles_list = json.dumps([{"file": ass_path.as_posix(), "id": 0, "name": "Subtitles"}], indent=4)
+        _prop(master, "kdenlive:sequenceproperties.subtitlesList", subtitles_list + "\n")
+        _prop(master, "kdenlive:sequenceproperties.globalSubtitleStyles", "[\n]\n")
+        _prop(master, "kdenlive:sequenceproperties.hidesubtitle", "0")
 
         flt = _sub(master, "filter", id=self.ids.next("filter"))
         _prop(flt, "mlt_service", "avfilter.subtitles")
+        _prop(flt, "av.alpha", "1")
         _prop(flt, "internal_added", "237")
-        _prop(flt, "av.filename", str(srt_path))
+        _prop(flt, "av.filename", str(ass_path))
         _prop(flt, "kdenlive:locked", "0")
 
     def _write_creative_transitions(self, master: ET.Element, sequence: Sequence,
@@ -490,6 +625,8 @@ class KdenliveXmlWriter:
                 if asset is None:
                     continue
                 self._clip_placement_id[clip.id] = self._new_placement_producer(mlt, asset, clip.speed)
+                if clip.id in self._linked_audio:
+                    self._linked_audio_placement[clip.id] = self._new_placement_producer(mlt, asset, clip.speed)
 
     def _new_placement_producer(self, mlt: ET.Element, asset: MediaAsset, speed: float = 1.0) -> str:
         """speed != 1.0 wraps the placement in MLT's real `timewarp`
@@ -541,49 +678,66 @@ class KdenliveXmlWriter:
             _prop(el, "kdenlive:file_size", str(asset.size_bytes))
         return chain_id
 
-    def _write_text_and_color_producers(self, mlt: ET.Element) -> None:
+    def _generated_producer(self, mlt: ET.Element, resource: str, bin_id: int, control_uuid: str,
+                            text: str | None = None) -> str:
+        """A color-service producer carrying Kdenlive's bin identity
+        (clip_type 2 = color clip). Without kdenlive:id/control_uuid,
+        Kdenlive 26 strips the placement on load ("Timeline clip without
+        bin reference found and removed") -- seen on a real project."""
         settings = self.project.settings
+        pid = self.ids.next("producer")
+        el = _sub(mlt, "producer", id=pid, **{"in": "00:00:00.000"}, out=frames_to_timecode(14999, settings.fps))
+        _prop(el, "length", "15000")
+        _prop(el, "eof", "pause")
+        _prop(el, "resource", resource)
+        _prop(el, "aspect_ratio", "1")
+        _prop(el, "mlt_service", "color")
+        _prop(el, "mlt_image_format", "rgb")
+        _prop(el, "kdenlive:id", str(bin_id))
+        _prop(el, "kdenlive:control_uuid", control_uuid)
+        _prop(el, "kdenlive:clip_type", "2")
+        _prop(el, "kdenlive:duration", frames_to_timecode(15000, settings.fps))
+        _prop(el, "kdenlive:folderid", "-1")
+        if text is not None:
+            flt = _sub(el, "filter", id=self.ids.next("filter"))
+            _prop(flt, "argument", text)
+            _prop(flt, "geometry", "0%,0%:100%,100%:100")
+            _prop(flt, "family", "Sans")
+            _prop(flt, "size", str(round(settings.height * 0.08)))
+            _prop(flt, "weight", "500")
+            _prop(flt, "fgcolour", "0xffffffff")
+            _prop(flt, "olcolour", "0x000000ff")
+            _prop(flt, "outline", "2")
+            _prop(flt, "halign", "center")
+            _prop(flt, "valign", "middle")
+            _prop(flt, "mlt_service", "dynamictext")
+        return pid
+
+    def _write_text_and_color_producers(self, mlt: ET.Element) -> None:
+        """Color and text clips become bin clips: one bin producer per
+        color (or per text clip) listed in main_bin, plus a dedicated
+        producer per placement -- the same "one instance per placement"
+        rule as _write_placement_producers."""
         sequence = self.project.active_sequence()
         if not sequence:
             return
+        bins: dict[tuple, tuple[int, str]] = {}
         for track in sequence.tracks:
             for clip in track.clips:
+                if clip.clip_type not in ("color", "text"):
+                    continue
                 if clip.clip_type == "color":
-                    # A dedicated producer per clip, not shared by color
-                    # value -- same "one instance per placement" rule as
-                    # _write_placement_producers; a shared producer
-                    # referenced from multiple playlists is what makes
-                    # Kdenlive's own loader silently strip clips, even
-                    # though melt tolerates it fine.
-                    pid = self.ids.next("producer")
-                    el = _sub(mlt, "producer", id=pid, **{"in": "00:00:00.000"},
-                              out=frames_to_timecode(14999, settings.fps))
-                    _prop(el, "length", "15000")
-                    _prop(el, "eof", "pause")
-                    _prop(el, "resource", _color_to_mlt(clip.color))
-                    _prop(el, "mlt_service", "color")
-                    self._color_producer_id[f"__color__{clip.id}"] = pid
-                elif clip.clip_type == "text":
-                    pid = self.ids.next("producer")
-                    el = _sub(mlt, "producer", id=pid, **{"in": "00:00:00.000"},
-                              out=frames_to_timecode(14999, settings.fps))
-                    _prop(el, "length", "15000")
-                    _prop(el, "eof", "pause")
-                    _prop(el, "resource", "0x00000000")
-                    _prop(el, "mlt_service", "color")
-                    flt = _sub(el, "filter", id=self.ids.next("filter"))
-                    _prop(flt, "argument", clip.text_content or "")
-                    _prop(flt, "geometry", "0%,0%:100%,100%:100")
-                    _prop(flt, "family", "Sans")
-                    _prop(flt, "size", str(round(settings.height * 0.08)))
-                    _prop(flt, "weight", "500")
-                    _prop(flt, "fgcolour", "0xffffffff")
-                    _prop(flt, "olcolour", "0x000000ff")
-                    _prop(flt, "outline", "2")
-                    _prop(flt, "halign", "center")
-                    _prop(flt, "valign", "middle")
-                    _prop(flt, "mlt_service", "dynamictext")
-                    self._color_producer_id[f"__text__{clip.id}"] = pid
+                    resource, text, key = _color_to_mlt(clip.color), None, ("color", _color_to_mlt(clip.color))
+                else:
+                    resource, text, key = "0x00000000", clip.text_content or "", ("text", clip.id)
+                if key not in bins:
+                    bins[key] = (self.ids.next_bin_id(), "{%s}" % uuid.uuid4())
+                    bin_pid = self._generated_producer(mlt, resource, *bins[key], text=text)
+                    self._generated_bin_entries.append(bin_pid)
+                bin_id, control_uuid = bins[key]
+                pid = self._generated_producer(mlt, resource, bin_id, control_uuid, text=text)
+                self._color_producer_id[f"__{clip.clip_type}__{clip.id}"] = pid
+                self._generated_bin_id[clip.id] = bin_id
 
     def _producer_ref(self, clip: Clip) -> str:
         if clip.clip_type == "color":
@@ -597,8 +751,13 @@ class KdenliveXmlWriter:
     # --------------------------------------------------------- playlists -
 
     def _write_track_clips(self, playlist: ET.Element, track: Track, settings) -> None:
+        # (clip, is_linked_audio): this track's own clips plus the sound of
+        # any video clips allocated to it.
+        items = [(c, False) for c in track.clips]
+        items += [(c, True) for c, t in self._linked_audio.values() if t.id == track.id]
+        audio_services = _audio_effect_services()
         cursor = 0
-        for clip in track.sorted_clips():
+        for clip, linked in sorted(items, key=lambda item: item[0].position):
             gap = clip.position - cursor
             if gap > 0:
                 _sub(playlist, "blank", length=str(gap))
@@ -606,7 +765,15 @@ class KdenliveXmlWriter:
                 raise InvalidOperationError(
                     f"Overlapping clips on track '{track.id}' at frame {clip.position}",
                 )
-            producer_ref = self._producer_ref(clip)
+            if linked:
+                producer_ref = self._linked_audio_placement[clip.id]
+                effects = [e for e in clip.effects if e.service in audio_services]
+            elif clip.id in self._linked_audio:
+                producer_ref = self._producer_ref(clip)
+                effects = [e for e in clip.effects if e.service not in audio_services]
+            else:
+                producer_ref = self._producer_ref(clip)
+                effects = clip.effects
             warped = bool(clip.asset_id) and clip.clip_type != "image" and clip.speed != 1.0
             if warped:
                 # The referenced producer is a timewarp wrapper (see
@@ -622,10 +789,10 @@ class KdenliveXmlWriter:
             entry = _sub(playlist, "entry", producer=producer_ref,
                          **{"in": frames_to_timecode(entry_in, settings.fps)},
                          out=frames_to_timecode(entry_out, settings.fps))
-            bin_id = self._asset_bin_id.get(clip.asset_id) if clip.asset_id else None
+            bin_id = self._asset_bin_id.get(clip.asset_id) if clip.asset_id else self._generated_bin_id.get(clip.id)
             if bin_id is not None:
                 _prop(entry, "kdenlive:id", str(bin_id))
-            for effect in clip.effects:
+            for effect in effects:
                 if not effect.enabled and not effect.keyframed_params and not effect.params:
                     continue
                 flt = _sub(entry, "filter", id=self.ids.next("filter"))
