@@ -458,7 +458,8 @@ class KdenliveXmlParser:
         props = _props(flt)
         service = props.pop("mlt_service", "unknown")
         disabled = props.pop("disable", None) == "1"
-        effect = EffectInstance(id=new_id("effect"), service=service, display_name=service, enabled=not disabled)
+        effect = EffectInstance(id=new_id("effect"), service=service, display_name=service, enabled=not disabled,
+                                kdenlive_id=props.pop("kdenlive_id", None))
         for key, value in props.items():
             # Values that look like "frame=val;frame=val" animation strings
             # are kept as raw params rather than decomposed into a

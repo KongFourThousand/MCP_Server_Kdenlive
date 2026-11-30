@@ -193,9 +193,10 @@ def register(mcp: FastMCP) -> None:
         session = get_state().get(project_id)
         project, clip, effect = _get_clip_and_effect(session, sequence_id, clip_id, effect_id)
         frame_value = tuple(value) if isinstance(value, list) else value
-        effect.set_keyframe(param_name, s2f(at_seconds, project), frame_value, resolve_easing(easing))
+        frame = s2f(at_seconds, project)
+        effect.set_keyframe(param_name, frame, frame_value, resolve_easing(easing))
         project.dirty = True
-        return tool_result(param_name=param_name, time=at_seconds, value=value)
+        return tool_result(param_name=param_name, time=f2s(frame, project), value=value)  # time as stored: whole frames
 
     @mcp.tool()
     @catch_errors

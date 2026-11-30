@@ -79,6 +79,10 @@ class EffectInstance:
     keyframed_params: dict[str, KeyframeTrack] = field(default_factory=dict)
     enabled: bool = True
     index: int = 0  # stacking order within the clip/track effect stack
+    # Kdenlive's effect id (effects/*.xml id=, usually the service name).
+    # Written as kdenlive_id; without it Kdenlive hides the filter and drops
+    # it on save. None = use `service`.
+    kdenlive_id: str | None = None
 
     def set_keyframe(self, param: str, frame: int, value: Any, easing: Easing = Easing.LINEAR,
                       bezier_handles: tuple[float, float, float, float] | None = None) -> None:

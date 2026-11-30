@@ -57,4 +57,5 @@ def create_effect(effect_id: str, *, params: dict[str, Any] | None = None) -> Ef
         service=definition.tag,
         display_name=definition.name,
         params=final_params,
+        kdenlive_id=definition.id,
     )

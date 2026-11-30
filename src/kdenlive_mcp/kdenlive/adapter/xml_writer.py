@@ -38,6 +38,7 @@ from pathlib import Path
 from kdenlive_mcp.core.assets.model import MediaAsset, MediaIndex
 from kdenlive_mcp.core.keyframes.easing import sample_track
 from kdenlive_mcp.core.timeline.linked_audio import allocate_linked_audio
+from kdenlive_mcp.kdenlive.effects.catalog import get_default_catalog as get_effect_catalog
 from kdenlive_mcp.core.timeline.model import (
     Clip, EffectInstance, KeyframeTrack, Project, Sequence, Track,
 )
@@ -784,7 +785,11 @@ class KdenliveXmlWriter:
             for effect in effects:
                 if not effect.enabled and not effect.keyframed_params and not effect.params:
                     continue
-                flt = _sub(entry, "filter", id=self.ids.next("filter"))
+                # in/out = the entry's: MLT times a filter's keyframes from
+                # its own in point, so without them keyframes count from the
+                # source's frame 0 and a clip that starts mid-source sees only
+                # the last keyframe. Kdenlive writes clip effects this way.
+                flt = _sub(entry, "filter", id=self.ids.next("filter"), **{"in": entry.get("in")}, out=entry.get("out"))
                 self._keyframe_track_to_filter_props(flt, effect, settings)
             cursor = clip.end
 
@@ -824,7 +829,18 @@ class KdenliveXmlWriter:
             if param_name in effect.keyframed_params:
                 continue
             _prop(flt, param_name, _fmt_value(value))
+        kdenlive_id = effect.kdenlive_id or effect.service
+        # Parameters Kdenlive's effect definition has and we left unset
+        # (Transform: compositing, distort, rotate_anchor). Kdenlive adds
+        # them on load and flags the project modified.
+        definition = get_effect_catalog().get(kdenlive_id)
+        written = set(effect.keyframed_params) | set(effect.params)
+        for param in definition.parameters if definition else []:
+            name, default = param.get("name"), param.get("default")
+            if name and name not in written and default is not None and "%" not in str(default):
+                _prop(flt, name, str(default))
         _prop(flt, "mlt_service", effect.service)
+        _prop(flt, "kdenlive_id", kdenlive_id)
         if not effect.enabled:
             _prop(flt, "disable", "1")
 

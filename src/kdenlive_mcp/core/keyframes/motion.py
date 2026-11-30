@@ -38,7 +38,7 @@ def _get_or_create_transform(clip: Clip) -> EffectInstance:
             return effect
     effect = EffectInstance(
         id=f"effect_{clip.id}_transform", service=QTBLEND_SERVICE,
-        display_name="Transform", index=clip.next_effect_index(),
+        display_name="Transform", index=clip.next_effect_index(), kdenlive_id="qtblend",
     )
     clip.effects.append(effect)
     return effect

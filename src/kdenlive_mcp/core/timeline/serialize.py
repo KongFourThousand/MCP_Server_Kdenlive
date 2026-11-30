@@ -61,7 +61,7 @@ def _effect_to_dict(e: EffectInstance) -> dict:
         "id": e.id, "service": e.service, "display_name": e.display_name,
         "params": {k: _value_to_dict(v) for k, v in e.params.items()},
         "keyframed_params": {k: _kf_track_to_dict(v) for k, v in e.keyframed_params.items()},
-        "enabled": e.enabled, "index": e.index,
+        "enabled": e.enabled, "index": e.index, "kdenlive_id": e.kdenlive_id,
     }
 
 
@@ -70,7 +70,7 @@ def _effect_from_dict(d: dict) -> EffectInstance:
         id=d["id"], service=d["service"], display_name=d["display_name"],
         params={k: _value_from_dict(v) for k, v in d.get("params", {}).items()},
         keyframed_params={k: _kf_track_from_dict(v) for k, v in d.get("keyframed_params", {}).items()},
-        enabled=d.get("enabled", True), index=d.get("index", 0),
+        enabled=d.get("enabled", True), index=d.get("index", 0), kdenlive_id=d.get("kdenlive_id"),
     )
 
 

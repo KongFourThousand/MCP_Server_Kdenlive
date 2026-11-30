@@ -138,3 +138,26 @@ def test_subtitle_house_style_from_project_metadata(tmp_path):
     fields = style.split(",")
     assert fields[1] == "Sarabun" and fields[7] == "-1"   # font, bold
     assert fields[5] == fields[6] == "&H193B291E"         # navy box, 90% opaque
+
+
+def test_clip_effects_carry_entry_in_out_and_kdenlive_identity(tmp_path):
+    # Without in/out MLT times keyframes from the source's frame 0, so a clip
+    # starting mid-source showed only its last keyframe; without kdenlive_id
+    # Kdenlive hid the effect and dropped it on save.
+    from kdenlive_mcp.core.keyframes import motion
+
+    project = new_project("Fx")
+    seq = project.active_sequence()
+    clip = ops.add_clip(project, seq.id, seq.video_tracks()[0].id, position=0, in_point=183, out_point=300,
+                        clip_type="color")
+    motion.animate_scale(clip, 1920, 1080, [(0, 1.0), (60, 1.4)])
+    out = tmp_path / "fx.kdenlive"
+    KdenliveXmlWriter(project, MediaIndex(index_path=None)).write(out)
+    root = ET.fromstring(out.read_text(encoding="utf-8"))
+    entry = next(e for p in root.findall("playlist") if p.get("id") != "main_bin" for e in p.findall("entry"))
+    (flt,) = entry.findall("filter")
+    assert (flt.get("in"), flt.get("out")) == (entry.get("in"), entry.get("out"))
+    props = _props(flt)
+    assert props["kdenlive_id"] == "qtblend"
+    assert {"compositing", "distort", "rotate_anchor"} <= set(props)
+    assert props["rect"].startswith("0=")  # keyframes stay relative to the clip
