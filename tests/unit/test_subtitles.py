@@ -135,4 +135,18 @@ def test_no_subtitle_filter_written_when_sequence_has_none(tmp_path):
     media_index = MediaIndex(index_path=None)
     out_path = tmp_path / "project.kdenlive"
     xml_text = KdenliveXmlWriter(project, media_index).to_string(target_path=out_path)
+    assert "avfilter.subtitles" not in xml_text and "avfilter.ass" not in xml_text
+
+
+def test_subtitles_burn_in_with_complex_shaping(tmp_path):
+    # avfilter.subtitles shapes text simply and drops Thai tone marks stacked
+    # over a vowel (นี่ rendered as นี); avfilter.ass with complex shaping doesn't.
+    project = new_project("Thai")
+    seq = project.active_sequence()
+    sub_ops.add_subtitle(project, seq.id, start_frame=0, end_frame=30, text="นี่คือครั้งแรก")
+    out_path = tmp_path / "project.kdenlive"
+    KdenliveXmlWriter(project, MediaIndex(index_path=None)).write(out_path)
+    xml_text = out_path.read_text(encoding="utf-8")
     assert "avfilter.subtitles" not in xml_text
+    assert '<property name="mlt_service">avfilter.ass</property>' in xml_text
+    assert '<property name="av.shaping">complex</property>' in xml_text

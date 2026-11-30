@@ -331,7 +331,7 @@ class KdenliveXmlParser:
 
         for flt in seq_el.findall("filter"):
             fprops = _props(flt)
-            if fprops.get("mlt_service") != "avfilter.subtitles":
+            if fprops.get("mlt_service") not in ("avfilter.subtitles", "avfilter.ass"):
                 continue
             srt_path = fprops.get("av.filename")
             if not srt_path:

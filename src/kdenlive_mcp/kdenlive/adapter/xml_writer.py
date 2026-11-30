@@ -467,8 +467,12 @@ class KdenliveXmlWriter:
         _prop(master, "kdenlive:sequenceproperties.globalSubtitleStyles", "[\n]\n")
         _prop(master, "kdenlive:sequenceproperties.hidesubtitle", "0")
 
+        # avfilter.ass with complex shaping, not Kdenlive's avfilter.subtitles:
+        # the subtitles filter lays text out with libass simple shaping, which
+        # drops Thai tone marks stacked over a vowel (นี่ -> นี, ครั้ง -> ครัง).
         flt = _sub(master, "filter", id=self.ids.next("filter"))
-        _prop(flt, "mlt_service", "avfilter.subtitles")
+        _prop(flt, "mlt_service", "avfilter.ass")
+        _prop(flt, "av.shaping", "complex")
         _prop(flt, "av.alpha", "1")
         _prop(flt, "internal_added", "237")
         _prop(flt, "av.filename", str(ass_path))

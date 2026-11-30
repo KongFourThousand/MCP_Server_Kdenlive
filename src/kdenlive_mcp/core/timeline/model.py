@@ -148,9 +148,9 @@ class Marker:
 
 @dataclass
 class Subtitle:
-    """One subtitle entry. Kdenlive stores the whole subtitle track as a
-    sibling .srt file (not inline in the .kdenlive XML) referenced by an
-    `avfilter.subtitles` filter on the sequence -- see kdenlive/adapter.
+    """One subtitle entry. The writer stores the subtitle track as a sibling
+    .ass file listed in the sequence's subtitlesList and burned in by an
+    `avfilter.ass` filter -- see kdenlive/adapter/xml_writer.py.
     """
     id: str
     start_frame: int
