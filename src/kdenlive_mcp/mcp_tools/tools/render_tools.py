@@ -43,10 +43,11 @@ def register(mcp: FastMCP) -> None:
 
     @mcp.tool()
     @catch_errors
-    def poll_render_status(job_id: str) -> dict:
-        """Check a render job's progress. Call this repeatedly until status
-        is "completed", "failed", or "cancelled"."""
-        job = get_render_manager().poll(job_id)
+    def poll_render_status(job_id: str, wait_seconds: float = 0) -> dict:
+        """Check a render job's progress. With wait_seconds > 0 (max 600),
+        block until the job is "completed", "failed" or "cancelled", or that
+        many seconds pass; with 0, return at once and call again later."""
+        job = get_render_manager().wait(job_id, min(float(wait_seconds), 600.0))
         return tool_result(job=job.to_dict())
 
     @mcp.tool()

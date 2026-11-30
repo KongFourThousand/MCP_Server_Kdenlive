@@ -65,6 +65,40 @@ class _JobHandle:
     process: subprocess.Popen
     log_path: Path
     scratch_project_path: Path
+    scratch_files: list[Path] = field(default_factory=list)
+
+    def remove_scratch(self) -> None:
+        for path in self.scratch_files or [self.scratch_project_path]:
+            path.unlink(missing_ok=True)
+
+
+def _write_profile(path: Path, project: Project, width: int, height: int) -> None:
+    """An MLT profile file: the project's frame rate at the requested size."""
+    from math import gcd
+
+    s = project.settings
+    g = gcd(width, height)
+    path.write_text(
+        f"description=render {width}x{height}\n"
+        f"frame_rate_num={s.fps_num}\nframe_rate_den={s.fps_den}\n"
+        f"width={width}\nheight={height}\nprogressive=1\n"
+        f"sample_aspect_num=1\nsample_aspect_den=1\n"
+        f"display_aspect_num={width // g}\ndisplay_aspect_den={height // g}\n"
+        f"colorspace={s.colorspace}\n",
+        encoding="ascii",
+    )
+
+
+def _kill_tree(process: subprocess.Popen) -> None:
+    """Stop the render and everything it spawned. Windows has no process
+    groups (os.killpg raised AttributeError there), so use taskkill /T."""
+    if os.name == "nt":
+        subprocess.run(["taskkill", "/PID", str(process.pid), "/T", "/F"], capture_output=True)
+    else:
+        try:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            process.terminate()
 
 
 class RenderManager:
@@ -113,20 +147,39 @@ class RenderManager:
         fps = project.settings.fps
         args = [str(scratch_project_path), "-consumer", f"avformat:{out_path}",
                 f"vcodec={_VIDEO_CODECS[video_codec]}", f"acodec={_AUDIO_CODECS[audio_codec]}"]
+        sequence_frames = project.active_sequence().duration() if project.active_sequence() else None
+        first = seconds_to_frames(start_seconds, fps) if start_seconds is not None else 0
+        last = seconds_to_frames(end_seconds, fps) if end_seconds is not None else None
         if start_seconds is not None:
-            args.append(f"in={seconds_to_frames(start_seconds, fps)}")
-        if end_seconds is not None:
-            args.append(f"out={seconds_to_frames(end_seconds, fps)}")
+            args.append(f"in={first}")
+        if last is not None:
+            args.append(f"out={last}")
+        scratch_files = [scratch_project_path]
         if width and height:
-            args.append(f"s={width}x{height}")
+            # A consumer s=/width=/height= override makes melt 7.43 stall on
+            # the last frame of these projects (never exits, no moov atom); a
+            # profile with the target size renders and scales cleanly.
+            profile_path = scratch_dir / f"{job_id}.profile"
+            _write_profile(profile_path, project, width, height)
+            args.append(f"mlt_profile={profile_path}")
+            scratch_files.append(profile_path)
 
         process = spawn_background("melt", args, stdout_path=log_path)
         job = RenderJob(id=job_id, project_id=project.id, output_path=str(out_path))
-        total_frames = project.active_sequence().duration() if project.active_sequence() else None
-        job.total_frames = total_frames
+        end_frame = last if last is not None else sequence_frames
+        job.total_frames = None if end_frame is None else max(1, end_frame - first + 1)
 
         self._jobs[job_id] = _JobHandle(job=job, process=process, log_path=log_path,
-                                         scratch_project_path=scratch_project_path)
+                                         scratch_project_path=scratch_project_path, scratch_files=scratch_files)
+        return job
+
+    def wait(self, job_id: str, timeout_seconds: float) -> RenderJob:
+        """Poll until the job leaves "running" or `timeout_seconds` pass."""
+        deadline = time.monotonic() + max(0.0, timeout_seconds)
+        job = self.poll(job_id)
+        while job.status == "running" and time.monotonic() < deadline:
+            time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
+            job = self.poll(job_id)
         return job
 
     def poll(self, job_id: str) -> RenderJob:
@@ -156,7 +209,7 @@ class RenderManager:
     def _finalize(self, handle: _JobHandle, exit_code: int) -> None:
         job = handle.job
         job.completed_at = time.time()
-        handle.scratch_project_path.unlink(missing_ok=True)
+        handle.remove_scratch()
 
         if job.status == "cancelled":
             return
@@ -196,14 +249,18 @@ class RenderManager:
         if job.status != "running":
             raise InvalidOperationError(f"Render job '{job_id}' is not running (status: {job.status})")
 
-        job.status = "cancelled"
+        _kill_tree(handle.process)
         try:
-            os.killpg(os.getpgid(handle.process.pid), signal.SIGTERM)
-        except (ProcessLookupError, PermissionError):
-            handle.process.terminate()
-        handle.process.wait(timeout=10)
+            handle.process.wait(timeout=10)
+        except subprocess.TimeoutExpired:
+            raise InvalidOperationError(
+                f"Render job '{job_id}' did not stop (melt pid {handle.process.pid})",
+                suggestion="The job is still running; try cancel_render again or end the melt process.",
+            ) from None
+        # Only now, with melt gone (and its lock on the file released).
+        job.status = "cancelled"
         job.completed_at = time.time()
-        handle.scratch_project_path.unlink(missing_ok=True)
+        handle.remove_scratch()
         Path(job.output_path).unlink(missing_ok=True)
         return job
 
