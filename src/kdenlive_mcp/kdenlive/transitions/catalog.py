@@ -180,6 +180,11 @@ def _discover_transitions_dir() -> Path | None:
 
     candidates: list[Path] = []
 
+    # Beside the effects folder: Windows installs keep both under
+    # <bin>/data/kdenlive/, and KDENLIVE_MCP_EFFECTS_DIR points there.
+    if cfg.kdenlive_effects_dir:
+        candidates.append(Path(cfg.kdenlive_effects_dir).parent / "transitions")
+
     if cfg.kdenlive_bin:
         bin_path = Path(cfg.kdenlive_bin)
         candidates.append(Path("/snap/kdenlive/current/usr/share/kdenlive/transitions"))

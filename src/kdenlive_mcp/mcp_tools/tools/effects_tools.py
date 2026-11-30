@@ -188,6 +188,7 @@ def register(mcp: FastMCP) -> None:
                       easing: str = "linear", sequence_id: str | None = None,
                       project_id: str | None = None) -> dict:
         """Add (or overwrite) a keyframe on any effect parameter, not just motion/transform.
+        `at_seconds` counts from the clip's own start, not the timeline.
         `value` may be a number or a list of numbers (e.g. for a multi-component param)."""
         session = get_state().get(project_id)
         project, clip, effect = _get_clip_and_effect(session, sequence_id, clip_id, effect_id)

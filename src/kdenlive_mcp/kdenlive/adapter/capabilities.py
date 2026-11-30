@@ -8,6 +8,7 @@ what's actually installed, discovered at call time (cheaply cached).
 from __future__ import annotations
 
 import re
+import subprocess
 from dataclasses import dataclass, field
 
 from kdenlive_mcp.config import get_config
@@ -78,6 +79,13 @@ def detect_capabilities() -> Capabilities:
         m = re.search(r"/kdenlive/(\d+)/", str(cfg.kdenlive_effects_dir))
         if m:
             caps.kdenlive_version = f"snap rev {m.group(1)}"
+    if caps.kdenlive_version is None and cfg.kdenlive_bin:
+        try:  # prints e.g. "kdenlive 26.08.3" without opening a window
+            out = subprocess.run([cfg.kdenlive_bin, "--version"], capture_output=True, text=True, timeout=15).stdout
+            m = re.search(r"kdenlive\s+(\d[\w.]*)", out or "")
+            caps.kdenlive_version = m.group(1) if m else None
+        except (OSError, subprocess.TimeoutExpired):
+            pass
 
     effect_catalog = get_effect_catalog()
     caps.effect_count = len(effect_catalog.all())
